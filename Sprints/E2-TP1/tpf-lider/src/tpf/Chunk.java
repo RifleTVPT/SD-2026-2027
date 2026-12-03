@@ -5,15 +5,20 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 
+/**
+ * Serializa e desserializa os registos incluídos num chunk.
+ * Usado por LeaderBot antes da cifra e por ChunkCryptoTest na leitura de teste.
+ * Os métodos são estáticos e não mantêm estado partilhado entre chamadas.
+ */
 public final class Chunk {
 
     // Representa uma entrada de registo individual dentro de um chunk.
     public static class RecordEntry {
-        public final long lsn;
-        public final long instante;
+        public final long lsn;          // Sequência atribuída pelo líder
+        public final long instante;     // Timestamp em milissegundos
         public final String autor;
         public final String canal;
-        public final String texto; // Texto guardado em Base64
+        public final String texto;      // Texto do registo em Base64
 
         public RecordEntry(long lsn, long instante, String autor, String canal, String texto) {
             this.lsn = lsn;
@@ -44,14 +49,14 @@ public final class Chunk {
         }
     }
 
-    // Serializa uma lista de registos e aplica padding até um múltiplo de PAD_BYTES.
-    // O padding serve para ocultar o tamanho exato dos dados (modelo Zero-Knowledge).
+    // Serializa uma lista de registos e arredonda o comprimento para um múltiplo de padBytes.
     public static byte[] serialize(List<RecordEntry> records, int padBytes) {
         StringBuilder sb = new StringBuilder();
         for (RecordEntry r : records) {
             sb.append(r.toLine()).append("\n");
         }
 
+        // O conteúdo textual é convertido para UTF-8 antes de calcular o padding.
         byte[] content = sb.toString().getBytes(StandardCharsets.UTF_8);
 
         int remainder = content.length % padBytes;
@@ -59,6 +64,7 @@ public final class Chunk {
                 ? content.length
                 : content.length + (padBytes - remainder);
 
+        // Arrays novos são inicializados a zero; só os bytes úteis são copiados.
         byte[] padded = new byte[targetLength];
         System.arraycopy(content, 0, padded, 0, content.length);
         return padded;
@@ -66,6 +72,7 @@ public final class Chunk {
 
     // Faz a operação inversa: reconstrói a lista de registos a partir dos bytes (ignorando o padding a 0x00).
     public static List<RecordEntry> deserialize(byte[] paddedData) {
+        // Remove os bytes nulos finais antes de descodificar as linhas.
         int validLen = paddedData.length;
         while (validLen > 0 && paddedData[validLen - 1] == 0) {
             validLen--;

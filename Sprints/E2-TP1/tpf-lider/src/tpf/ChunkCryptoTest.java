@@ -10,9 +10,15 @@ import java.security.SecureRandom;
 import java.util.Base64;
 import java.util.List;
 
+/**
+ * Testes executáveis de Chunk e ChunkCrypto.
+ * Corre-se pelo main() sem serviços externos; também verifica chunks presentes
+ * em selados/ quando o diretório do líder está disponível.
+ */
 public class ChunkCryptoTest {
 
     public static void main(String[] args) throws Exception {
+        // Primeiro testa a ida e volta em memória com chaves geradas para o teste.
         System.out.println("=== TESTES OBRIGATÓRIOS DE ChunkCrypto E Chunk ===");
 
         SecureRandom rng = new SecureRandom();

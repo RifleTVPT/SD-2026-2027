@@ -3,16 +3,19 @@ package tpf;
 import java.util.*;
 
 /**
- * Experiência 5 do Sprint 3:
- * Mede a distribuição da primeira escolha de Placement.choose sobre 10 000 chunkIds
- * para 4 réplicas com quotas de 8, 2, 4 e 6 MB e alfa = 0, 1 e 2.
+ * Programa autónomo para executar a experiência estatística do Placement.
+ * Chama Placement.choose repetidamente sem reservas e escreve as contagens no
+ * stdout; não inicia líder, réplica nem threads de serviço.
+ * Alfa = 0.0, 1.0 e 2.0 são testados com o mesmo conjunto de capacidades e chunkIds.
+ * Alfa = 0.0 deve distribuir uniformemente; alfa > 1.0 deve favorecer as réplicas com mais espaço livre.; alfa = 2.0 deve favorecer ainda mais as réplicas com mais espaço livre.
+ * por exemplo, neste caso, com alfa = 0.0 e fator 1, seria aproximadamente 25% dos chunks para cada replica (2500), com 1.0 seria 40% para A, 10 para B, 20 para C e 30 para D, com 2.0 seris 53 para A, 4 para B, 13 para C e 30 para D
  */
 public class PlacementExperiment {
 
     public static void main(String[] args) {
         int totalChunks = 10_000;
         long tamanhoChunk = 4096L;
-        long mb = 1024L * 1024L;
+        long mb = 1024L * 1024L;//transforma bytes em mb
 
         List<Placement.Candidate> replicas = List.of(
                 new Placement.Candidate("A (8 MB)", 8 * mb),
@@ -22,6 +25,7 @@ public class PlacementExperiment {
         );
 
         for (double alfa : new double[]{0.0, 1.0, 2.0}) {
+            // Cada valor de alfa usa o mesmo conjunto de capacidades e chunkIds.
             Placement p = new Placement(alfa, Wire.MARGEM_BYTES);
             Map<String, Integer> contagem = new LinkedHashMap<>();
             for (Placement.Candidate c : replicas) contagem.put(c.id, 0);

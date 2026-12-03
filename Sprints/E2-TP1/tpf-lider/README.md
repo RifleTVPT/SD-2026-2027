@@ -176,3 +176,60 @@ A durabilidade usa `max(W_MIN, floor(R/2) + 1)`. Para `R=3` são necessários 2 
    Garante durabilidade real no disco da réplica antes da confirmação ao líder.
 7. **Por que usar o ID autenticado da sessão WebSocket?**  
    Impede que nós forjem o ID de terceiros na mensagem de texto do ACK.
+
+---
+
+## Sprint E2-04 - Extensões técnicas
+
+### 6.1 Formato do Manifesto
+
+O formato em claro usa uma linha por entrada do catálogo:
+
+```text
+chunkId;lsnDe;lsnAte;tamanho;replica1,replica2;estado
+```
+
+As linhas são codificadas em UTF-8 e cifradas por `ChunkCrypto.seal(...)` com HKDF-SHA256,
+salt aleatório de 32 bytes, AES-256-GCM, nonce de 12 bytes e o AAD
+`"tpf-v1" || versaoChave || salt || nonce`.
+
+O manifesto é transmitido em `MANIFESTO;<versao>;<chunkId>;<versaoChave>;<salt>;<nonce>;<dados>`.
+A réplica guarda apenas a versão superior. `MANIFESTO_MS=15000 ms` dá uma cópia periódica
+mesmo em inatividade; alterações críticas fazem uma publicação antecipada na ronda seguinte
+do reconciliador.
+
+## 6.2 Concorrência e Sincronização
+
+- `Catalog.entradas`: protegido pelos métodos `synchronized` de `Catalog`. As threads de ACK,
+  selagem, inventário, recuperação e reconciliador usam o mesmo monitor.
+- `ReplicaRegistry.replicas`: protegido por `synchronized` em `ReplicaRegistry`.
+- `storesPendentes`, `fetchesPendentes` e `possesPendentes`: `ConcurrentHashMap`, com chave
+  composta `<pedido>|<replica>` e remoção atómica.
+- Exclusão mútua em `Catalog.confirmar(...)` impede o reconciliador de observar uma atualização
+  de ACK a meio da alteração ou da escrita atomica em `catalogo.txt`.
+
+## 6.3 Questões de Reflexão
+
+1. **Catálogo:** é ele que associa chunkId, intervalo de LSN e réplicas; sem ele só existiriam bytes sem localização nem contexto de reconstrução.
+2. **Figura 4:** ao regressar, A envia inventário; c1 pode ser repetido ou apagado conforme o catálogo e R.
+3. **Manifesto v3:** fornece metadados cifrados do catálogo, mas não revela texto dos registos às réplicas.
+4. **chunkId sobre cifrado:** impede que o hash dependa do texto claro e preserva endereçamento por conteúdo opaco.
+5. **aad:** construído em `ChunkCrypto.aad(...)`; hash antes de `open()`; recuperação total escolhe o manifesto autenticado com maior versão.
+6. **ACK inconsistente:** seria possível ler replicas parcialmente atualizadas; synchronized em `Catalog` elimina esse estado intermédio.
+7. **SUSPEITA:** continua a contar para evitar reparações desnecessárias durante reinícios/redes lentas.
+8. **Falha do líder:** perde-se o chunk aberto e dados selados sem durabilidade; coincide com a janela de cerca de 9 segundos.
+9. **Desafios:** persistidos em `desafios.txt`, consumidos uma vez e não reutilizados.
+10. **Múltiplos líderes:** surge consenso sobre a master key, catálogo, LSN e versão do manifesto.
+
+## 7. Secção 13 — Métricas de Desempenho e Cenários de Falha
+
+Valores observados nos ensaios executados e validados com `ArquivoCheck` (408 registos finais, 11 chunks, 0 registos duráveis perdidos, 0 ocorrências de texto em claro `> 8` caracteres, 0 divergências entre catálogo e disco):
+
+### 7.1 Ensaios Executados
+
+| Ensaio | Escritas aceites | Menor nº de cópias | Registos perdidos | Detetado por | Instante / Duração | Reposição automática |
+|---|---:|---:|---:|---|---|---|
+| 11(a) / 11(e) Recuperação total do líder (sem disco) | Sim (após arranque) | 2 (A morta) | 0 duráveis (`RECUPERADO 1..95`) | `Recovery.recuperarTudo()` | Arranque (~8 s) | Sim (`FETCH` em D $\rightarrow$ B; excesso removido em B) |
+| 11(c) Falha da réplica C | Sim | 2 | 0 | `HeartbeatMonitor` + `Reconciler` | `MORTA` + 4,20 s (1.ª reparação) / 4,66 s (último ACK, 5 chunks) | Sim (e `EXCESSO` removido em B no regresso de C) |
+| 11(d) Alteração dinâmica R = 2 / 4 / 3 | Sim | 2 (com R=2) | 0 | `Reconciler` | R=2: ~0,12 s \| R=4: < 5 s \| R=3: ~0,09 s | Sim (convergência automática para R=3) |
+| Recuperação parcial (`/recuperar 1 200`) | Sim | 3 | 0 | `Recovery.recuperar()` | Imediato via `FETCH` (réplica A) | N/A (leitura direta das réplicas) |

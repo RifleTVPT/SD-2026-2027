@@ -1,8 +1,9 @@
 package tpf;
 
 /**
- * Monitor individual de estado de uma réplica com base nos heartbeats recebidos.
- * Estados possíveis: VIVA -> SUSPEITA (após SUSPEITA_MS) -> MORTA (após MORTA_MS).
+ * Mantém o último heartbeat e o estado temporal de uma réplica.
+ * ReplicaRegistry chama estes métodos a partir das callbacks de heartbeat e
+ * do scheduler que atualiza os estados; os campos são protegidos por synchronized.
  */
 public final class HeartbeatMonitor {
 
@@ -27,6 +28,7 @@ public final class HeartbeatMonitor {
      */
     public synchronized Estado avaliar(long agoraMs) {
         long semHb = agoraMs - ultimoHbMs;
+        // O limiar MORTA tem precedência porque é o estado mais antigo dos dois.
         if (semHb >= Wire.MORTA_MS) {
             estado = Estado.MORTA;
         } else if (semHb >= Wire.SUSPEITA_MS) {

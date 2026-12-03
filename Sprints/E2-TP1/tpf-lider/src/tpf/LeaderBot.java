@@ -13,6 +13,7 @@ import net.dv8tion.jda.api.interactions.commands.OptionType;
 import net.dv8tion.jda.api.interactions.commands.build.Commands;
 import net.dv8tion.jda.api.interactions.commands.build.SubcommandData;
 import net.dv8tion.jda.api.requests.GatewayIntent;
+import net.dv8tion.jda.api.utils.FileUpload;
 
 import java.io.File;
 import java.io.IOException;
@@ -38,6 +39,21 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.*;
 
+/**
+ * Listener JDA e coordenador central do líder (escrita durável, selagem, replicação e recuperação).
+ *
+ * PAPEL NO SISTEMA:
+ * - Recebe registos no canal `#arquivo` e via slash commands (`/registar`, `/rajada`), grava com fsync
+ *   em `registos.log`, sela e cifra chunks (ChunkCrypto) e inicia a escrita replicada em R_ATUAL réplicas.
+ * - Aloja o PubSubHub WebSocket e encaminha heartbeats, ACKs, inventários, manifestos, DATA e POSSE.
+ * - No Sprint E2-04, integra o Reconciler (manutenção periódica de R, excesso, posse e manifesto) e o
+ *   Recovery (recuperação parcial via `/recuperar` e recuperação total automática no arranque sem `catalogo.txt`).
+ *
+ * MODELO DE THREADS E CONCORRÊNCIA:
+ * - Threads JDA (comandos/mensagens), threads WebSocket do PubSubHub, scheduler de selagem/timeouts,
+ *   thread do Reconciler e threads dedicadas para `/rajada` e `/recuperar`.
+ * - O log e o chunk aberto usam métodos `synchronized`; Catalog e ReplicaRegistry usam os seus próprios monitores.
+ */
 public class LeaderBot extends ListenerAdapter {
 
     private static final String ROLE_ADMIN = "admin-arquivo";
@@ -57,6 +73,8 @@ public class LeaderBot extends ListenerAdapter {
     private static ReplicaRegistry registry;
     private static Catalog catalog;
     private static PubSubHub hub;
+    private static Reconciler reconciler;
+    private static Recovery recovery;
 
     // Controlo de envios STORE pendentes por chunk: chunkId -> Set<replicaId>
     private static final Map<String, Set<String>> storesPendentes = new ConcurrentHashMap<>();
@@ -64,12 +82,22 @@ public class LeaderBot extends ListenerAdapter {
     private static final Map<String, Set<String>> replicasTentadas = new ConcurrentHashMap<>();
 
     public LeaderBot() {
-        initMasterKeyAndStorage();
-        recoverLsnFromFile();
-        registry = new ReplicaRegistry(LeaderBot::logEvent);
-        catalog = new Catalog(BASE_DIR);
-        initScheduler();
-        initHub();
+        initMasterKeyAndStorage();//cria ou inicializa a master key e a pasta de selados
+        recoverLsnFromFile(); //verifica o fiecheiro de registos.log para ver o ultimo lsn
+        registry = new ReplicaRegistry(LeaderBot::logEvent);//cria o registo das replicas que ele ja conhece, que estao no ficheiro de replicas.txt criado no hub
+        catalog = new Catalog(BASE_DIR); //cria o catalogo de chunks se nao tiver ou arranca se ja tiver
+        boolean precisaRecuperacaoTotal = !Files.exists(BASE_DIR.resolve("catalogo.txt"))
+                && Files.exists(BASE_DIR.resolve("master.key"));
+        initScheduler(); //inicia o agendador de selagem de chunks depois dos 5 segundos
+        initHub(); //inicia o hub (intermediario) que também é o lider
+        recovery = new Recovery(BASE_DIR, catalog, registry, hub, crypto, LeaderBot::logEvent);
+        reconciler = new Reconciler(BASE_DIR, catalog, registry, hub, crypto, LeaderBot::logEvent);
+        if (precisaRecuperacaoTotal) {
+            if (recovery.recuperarTudo(reconciler)) {
+                recoverLsnFromFile();
+            }
+        }
+        reconciler.iniciar();
     }
 
     private static Path resolveBaseDir() {
@@ -106,7 +134,7 @@ public class LeaderBot extends ListenerAdapter {
         }
     }
 
-    private static void restrictToOwnerOnly(Path path) {
+    private static void restrictToOwnerOnly(Path path) { //restringir o acesso a master.key apenas para o dono
         try {
             if (FileSystems.getDefault().supportedFileAttributeViews().contains("posix")) {
                 Files.setPosixFilePermissions(path, PosixFilePermissions.fromString("r--------"));
@@ -117,13 +145,7 @@ public class LeaderBot extends ListenerAdapter {
                     AclEntry entry = AclEntry.newBuilder()
                             .setType(AclEntryType.ALLOW)
                             .setPrincipal(owner)
-                            .setPermissions(EnumSet.of(
-                                    AclEntryPermission.READ_DATA,
-                                    AclEntryPermission.READ_ATTRIBUTES,
-                                    AclEntryPermission.READ_NAMED_ATTRS,
-                                    AclEntryPermission.READ_ACL,
-                                    AclEntryPermission.SYNCHRONIZE
-                            ))
+                            .setPermissions(EnumSet.allOf(AclEntryPermission.class))
                             .build();
                     aclView.setAcl(Collections.singletonList(entry));
                 } else {
@@ -158,7 +180,8 @@ public class LeaderBot extends ListenerAdapter {
         }
     }
 
-    private static synchronized void initScheduler() {
+    private static synchronized void initScheduler() {//agengador para atualizar o estado a cada 1 segundo
+       //tem o 2 proque é uma pool de threads, serve tambem para a thread que disapara os timeouts de 4 segundos das rondas store
         scheduler = Executors.newScheduledThreadPool(2, r -> {
             Thread t = new Thread(r, "tpf-scheduler");
             t.setDaemon(true);
@@ -173,9 +196,9 @@ public class LeaderBot extends ListenerAdapter {
         hub = new PubSubHub(
                 Wire.PORTO,
                 BASE_DIR,
-                LeaderBot::processarMensagemLider,
-                (id, ev) -> registry.registarOuAtualizar(id),
-                LeaderBot::logEvent
+                LeaderBot::processarMensagemLider,//processa as mensagens do seu topico, este é o callback
+                (id, ev) -> registry.registarOuAtualizar(id),//registar ou atualizar o estado das replicas
+                LeaderBot::logEvent //ficheiro de log do lider
         );
         hub.start();
     }
@@ -193,24 +216,35 @@ public class LeaderBot extends ListenerAdapter {
 
     // Receção de Mensagens do Tópico 'tpf-lider' (HB, INVENTARIO, ACK)
     private static void processarMensagemLider(String replicaAutenticada, String payload) {
+        // O ID autenticado vem da sessão WebSocket, não do texto do payload.
         try {
             if (payload.startsWith("HB;")) {
-                // HB;<id>;<usados>;<quota>
-                String[] p = payload.split(";");
-                if (p.length >= 4 && replicaAutenticada.equals(p[1])) {
-                    long usados = Long.parseLong(p[2]);
+                String[] p = payload.split(";", -1);
+                if (p.length >= 7 && replicaAutenticada.equals(p[1])) {
+                    long usados = Long.parseLong(p[4]);
                     long quota = Long.parseLong(p[3]);
                     registry.onHeartbeat(replicaAutenticada, usados, quota);
                 }
             } else if (payload.startsWith("INVENTARIO;")) {
-                // INVENTARIO;<id>;<chunkId1>,<chunkId2>,...
-                String[] p = payload.split(";", 3);
-                if (p.length >= 2 && replicaAutenticada.equals(p[1])) {
-                    String lista = (p.length == 3) ? p[2] : "";
-                    int qtd = lista.isBlank() ? 0 : lista.split(",").length;
-                    System.out.println("[INVENTARIO] Réplica " + replicaAutenticada + " reportou " + qtd + " chunks.");
-                    logEvent("INVENTARIO", replicaAutenticada + " chunks=" + qtd);
+                Wire.InventarioMsg inv = Wire.InventarioMsg.decode(payload);
+                if (!replicaAutenticada.equals(inv.replica)) return;
+                if (recovery != null && recovery.isEmRecuperacaoTotal()) {
+                    recovery.onInventarioResposta(replicaAutenticada, inv);
+                } else {
+                    if (reconciler != null) reconciler.onInventario(replicaAutenticada, inv.chunkIds);
+                    if (recovery != null) recovery.recolherInventario(replicaAutenticada, inv);
                 }
+                logEvent("INVENTARIO", replicaAutenticada + " chunks=" + inv.chunkIds.size());
+            } else if (payload.startsWith("DATA;")) {
+                Wire.DataMsg data = Wire.DataMsg.decode(payload);
+                if (recovery != null) recovery.onDataResposta(replicaAutenticada, data);
+            } else if (payload.startsWith("MANIFESTO;")) {
+                Wire.ManifestoMsg manifesto = Wire.ManifestoMsg.decode(payload);
+                if (manifesto != null) recovery.recolherManifesto(manifesto);
+                if (manifesto != null) recovery.onManifestoResposta(replicaAutenticada, manifesto);
+            } else if (payload.startsWith("POSSE;")) {
+                Wire.PosseMsg posse = Wire.PosseMsg.decode(payload);
+                if (reconciler != null) reconciler.processarPosse(posse, replicaAutenticada);
             } else if (payload.startsWith("ACK;")) {
                 // ACK;<id>;<chunkId>;<sha256>
                 String[] p = payload.split(";");
@@ -220,6 +254,7 @@ public class LeaderBot extends ListenerAdapter {
                 String sha256 = p[3];
 
                 // Validação 1: ID na mensagem == ID autenticado na ligação
+                // se o id da mensagem (id da replica) nao for igual ao id autenticado (replica autenticada)
                 if (!replicaAutenticada.equals(idMsg)) {
                     logEvent("ACK-REJEITADO", chunkId + " " + idMsg + " id_forjado_por_" + replicaAutenticada);
                     System.err.println("[ACK-REJEITADO] ID forjado: " + idMsg + " na ligação de " + replicaAutenticada);
@@ -241,14 +276,18 @@ public class LeaderBot extends ListenerAdapter {
                     return;
                 }
 
-                Catalog.EntradaCatalogo entrada = catalog.get(chunkId);
+                Catalog.EntradaCatalogo entrada = catalog.get(chunkId);//nova entrada no catalogo para atualizar o mesmo
                 if (entrada != null) {
-                    registry.confirmarReserva(replicaAutenticada, entrada.tamanho);
+                    registry.confirmarReserva(replicaAutenticada, entrada.tamanho); //confirma a reserva do chunk, ou seja, diminui os resevrados e aumenta os usados
                     logEvent("ACK", chunkId + " " + replicaAutenticada);
-                    boolean tornouDuravel = catalog.confirmar(chunkId, replicaAutenticada);
+                    boolean tornouDuravel = catalog.confirmar(chunkId, replicaAutenticada); //se ficou durvael, atualiza-se o catalogo
                     if (tornouDuravel) {
                         logEvent("DURAVEL", chunkId);
                         System.out.println("[DURAVEL] Chunk " + chunkId.substring(0, 12) + "... atingiu quórum!");
+                    }
+                    if (reconciler != null) {
+                        reconciler.conclusaoReparacao(true);
+                        reconciler.marcarCatalogoMudou();
                     }
                 }
             }
@@ -265,6 +304,7 @@ public class LeaderBot extends ListenerAdapter {
         String linha = currentLsn + ";" + instante + ";" + autor + ";" + canal + ";" + textoBase64 + "\n";
 
         Path logPath = BASE_DIR.resolve("registos.log");
+        // O registo é forçado ao disco antes de ser adicionado ao chunk em memória.
         try (FileChannel channel = FileChannel.open(logPath, StandardOpenOption.CREATE, StandardOpenOption.WRITE, StandardOpenOption.APPEND)) {
             channel.write(ByteBuffer.wrap(linha.getBytes(StandardCharsets.UTF_8)));
             channel.force(true); // Força o fsync físico para o disco antes de prosseguir
@@ -305,6 +345,7 @@ public class LeaderBot extends ListenerAdapter {
             long lsnDe = openChunkRecords.get(0).lsn;
             long lsnAte = openChunkRecords.get(openChunkRecords.size() - 1).lsn;
 
+            // Este método pode correr no scheduler ou após um registo que excedeu o limite.
             byte[] serialized = Chunk.serialize(openChunkRecords, Wire.PAD_BYTES);
             ChunkCrypto.Sealed sealed = crypto.seal(serialized);
 
@@ -331,61 +372,82 @@ public class LeaderBot extends ListenerAdapter {
 
             // Sprint 3: Entra no catálogo e inicia replicação
             catalog.adicionar(sealed.id, lsnDe, lsnAte, tamanho);
+            reconciler.gerarDesafiosChunk(sealed);
             String hdrB64 = Base64.getEncoder().encodeToString(headerContent.getBytes(StandardCharsets.UTF_8));
             String binB64 = Base64.getEncoder().encodeToString(sealed.ciphertext);
 
-            replicasTentadas.put(sealed.id, ConcurrentHashMap.newKeySet());
-            storesPendentes.put(sealed.id, ConcurrentHashMap.newKeySet());
-            executarRondaColocacao(sealed.id, tamanho, hdrB64, binB64, 1);
+            replicasTentadas.put(sealed.id, ConcurrentHashMap.newKeySet()); //vai ver as que ja foram escolhidas em rondas anteriores
+            storesPendentes.put(sealed.id, ConcurrentHashMap.newKeySet()); 
+            executarRondaColocacao(sealed.id, tamanho, hdrB64, binB64, 1);//começar a primeira ronda do store
         } catch (Exception e) {
             System.err.println("Erro ao selar chunk: " + e.getMessage());
             logEvent("ERRO", "Falha ao selar chunk: " + e.getMessage());
         }
     }
 
+    /**
+     * Envia um STORE de reparação para uma réplica escolhida pelo Reconciler e agenda libertação
+     * da reserva caso o ACK não chegue dentro de ACK_TIMEOUT_MS.
+     * Onde é utilizado: Reconciler.repararSubreplicados().
+     */
+    public static void enviarStoreReparacao(String chunkId, long tamanho, String replica,
+                                             String hdrB64, String binB64) {
+        Set<String> pendentes = storesPendentes.computeIfAbsent(chunkId, k -> ConcurrentHashMap.newKeySet());
+        pendentes.add(replica);
+        logEvent("STORE", chunkId + " -> " + replica);
+        hub.publish(Wire.topicReplica(replica), "STORE;" + chunkId + ";" + hdrB64 + ";" + binB64);
+        scheduler.schedule(() -> {
+            if (pendentes.remove(replica)) {
+                registry.libertar(replica, tamanho);
+                reconciler.conclusaoReparacao(false);
+            }
+        }, Wire.ACK_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+    }
+
     // Executa uma ronda de colocação do chunk nas réplicas escolhidas pelo Placement
     private static void executarRondaColocacao(String chunkId, long tamanho, String hdrB64, String binB64, int ronda) {
-        Set<String> confirmadas = catalog.copias(chunkId);
-        int emFalta = Wire.R - confirmadas.size();
+        Set<String> confirmadas = catalog.copias(chunkId); //obtem as replicas que ja tem esse chunk
+        int emFalta = Wire.R_ATUAL - confirmadas.size(); //calcula quantas replicas faltam para o fator de replicação
         if (emFalta <= 0) return;
 
         if (ronda > Wire.MAX_RONDAS) {
-            if (confirmadas.size() < Wire.R) {
-                logEvent("SUBREPLICADO", chunkId + " " + confirmadas.size() + "/" + Wire.R);
+            if (confirmadas.size() < Wire.R_ATUAL) {
+                logEvent("SUBREPLICADO", chunkId + " " + confirmadas.size() + "/" + Wire.R_ATUAL); //se nao atingir o fator de replicação ate ao final das 3 rondas, entao é subreplicado (mesmo se for duravel)
             }
             return;
         }
 
         logEvent("RONDA", chunkId + " " + ronda);
         Set<String> tentadas = replicasTentadas.computeIfAbsent(chunkId, k -> ConcurrentHashMap.newKeySet());
+        // reserveAndChoose atualiza as reservas antes de esta thread publicar STORE.
         List<String> escolhidas = registry.reserveAndChoose(chunkId, tamanho, emFalta, tentadas);
 
-        if (confirmadas.size() + escolhidas.size() < Wire.R) {
-            logEvent("SUBREPLICADO", chunkId + " " + (confirmadas.size() + escolhidas.size()) + "/" + Wire.R);
+        if (confirmadas.size() + escolhidas.size() < Wire.R_ATUAL) {
+            logEvent("SUBREPLICADO", chunkId + " " + (confirmadas.size() + escolhidas.size()) + "/" + Wire.R_ATUAL);
         }
 
-        if (escolhidas.isEmpty()) return;
+        if (escolhidas.isEmpty()) return; // se nao houver suficientes para
 
         Set<String> pendentes = storesPendentes.computeIfAbsent(chunkId, k -> ConcurrentHashMap.newKeySet());
-        String msgStore = "STORE;" + chunkId + ";" + hdrB64 + ";" + binB64;
+        String msgStore = "STORE;" + chunkId + ";" + hdrB64 + ";" + binB64; //manda um store para as restantes replicas
 
-        for (String repId : escolhidas) {
-            tentadas.add(repId);
-            pendentes.add(repId);
+        for (String repId : escolhidas) { //para cada replica escolhida
+            tentadas.add(repId); //adiciona essa replica a tentada para evitar ser escolhida noutra ronda
+            pendentes.add(repId); //adiciona eesa replica a lista de pendentes
             logEvent("STORE", chunkId + " -> " + repId);
-            hub.publish(Wire.topicReplica(repId), msgStore);
+            hub.publish(Wire.topicReplica(repId), msgStore); //publica a mensagem de store
         }
 
         // Agenda verificação ao fim de ACK_TIMEOUT_MS
         scheduler.schedule(() -> {
             for (String repId : escolhidas) {
                 if (pendentes.remove(repId)) {
-                    registry.libertar(repId, tamanho);
+                    registry.libertar(repId, tamanho); //liberta o tamanho do reservados
                 }
             }
-            Set<String> atuais = catalog.copias(chunkId);
-            if (atuais.size() < Wire.R) {
-                executarRondaColocacao(chunkId, tamanho, hdrB64, binB64, ronda + 1);
+            Set<String> atuais = catalog.copias(chunkId);//obtem as copias do cunks que enviaram realmente o ack
+            if (atuais.size() < Wire.R_ATUAL) {
+                executarRondaColocacao(chunkId, tamanho, hdrB64, binB64, ronda + 1); //se continuar a faltar, faz recursivamente ate atingir o fator de replicação ou o numero maximo de rondas
             }
         }, Wire.ACK_TIMEOUT_MS, TimeUnit.MILLISECONDS);
     }
@@ -477,27 +539,37 @@ public class LeaderBot extends ListenerAdapter {
             }
 
             case "estado" -> {
-                registry.atualizarEstados(System.currentTimeMillis());
-                List<ReplicaRegistry.InfoReplica> reps = registry.snapshot();
-                Collection<Catalog.EntradaCatalogo> chunks = catalog.todas();
+                registry.atualizarEstados(System.currentTimeMillis()); // função que atualiza o estado mais recente das replicas
+                List<ReplicaRegistry.InfoReplica> reps = registry.snapshot(); // tira um snapshot a esse estado atual
+                Collection<Catalog.EntradaCatalogo> chunks = catalog.todas(); //retorna as entradas do catalogo para saber o numero de chunks
 
                 int selados = 0, duraveis = 0, subreplicados = 0;
+                int menosR = 0, igualR = 0, maisR = 0;
                 Map<String, Integer> chunksPorReplica = new HashMap<>();
 
                 for (Catalog.EntradaCatalogo c : chunks) {
                     if (c.estado == Catalog.EstadoChunk.SELADO) selados++;
                     else duraveis++;
-                    if (c.replicas.size() < Wire.R) subreplicados++;
+                    if (c.replicas.size() < Wire.R_ATUAL) subreplicados++;
+                    int copiasNaoMortas = catalog.copiasNaoMortas(c.chunkId, registry).size();
+                    if (copiasNaoMortas < Wire.R_ATUAL) menosR++;
+                    else if (copiasNaoMortas == Wire.R_ATUAL) igualR++;
+                    else maisR++;
                     for (String rId : c.replicas) {
                         chunksPorReplica.merge(rId, 1, Integer::sum);
                     }
                 }
 
-                StringBuilder sb = new StringBuilder("📊 **Estado do Sistema (R=" + Wire.R + ", Quórum=" + Wire.quorumDuravel(Wire.R) + ")**\n");
+                StringBuilder sb = new StringBuilder("📊 **Estado do Sistema (R=" + Wire.R_ATUAL + ", Quórum=" + Wire.quorumDuravel(Wire.R_ATUAL) + ")**\n");
                 sb.append("**Chunks:** Total=").append(chunks.size())
                   .append(" | `SELADO`=").append(selados)
                   .append(" | `DURAVEL`=").append(duraveis)
-                  .append(" | Subreplicados=").append(subreplicados).append("\n\n");
+                  .append(" | <R=").append(menosR)
+                  .append(" | =R=").append(igualR)
+                  .append(" | >R=").append(maisR)
+                  .append(" | Subreplicados=").append(subreplicados)
+                  .append("\n**Manifesto:** v").append(reconciler.getVersaoManifesto())
+                  .append(" | Reparações em curso=").append(reconciler.getReparacoesEmCurso()).append("\n\n");
 
                 sb.append("**Réplicas (" + reps.size() + "):**\n");
                 if (reps.isEmpty()) {
@@ -542,7 +614,9 @@ public class LeaderBot extends ListenerAdapter {
                     event.reply("❌ Argumento inválido: o fator de replicação R deve ser um número inteiro >= 1.").setEphemeral(true).queue();
                     return;
                 }
-                event.reply("«/config r recebido: n=" + n + " — provisório (convergência no Sprint 4)»").queue();
+                Wire.R_ATUAL = (int) n;
+                reconciler.marcarCatalogoMudou();
+                event.reply("✅ Fator de replicação alterado para R=" + n + ". O reconciliador fará a convergência.").queue();
             }
 
             case "recuperar" -> {
@@ -563,7 +637,27 @@ public class LeaderBot extends ListenerAdapter {
                     event.reply("❌ Argumento inválido: 'de' (" + de + ") não pode ser maior que 'ate' (" + ate + ").").setEphemeral(true).queue();
                     return;
                 }
-                event.reply("«/recuperar recebido: de=" + de + ", ate=" + ate + " — provisório (Sprint 4)»").queue();
+                event.deferReply().queue();
+                new Thread(() -> {
+                    List<Chunk.RecordEntry> regs = recovery.recuperar(de, ate);
+                    if (regs.isEmpty()) {
+                        event.getHook().sendMessage("⚠️ Nenhum registo recuperado no intervalo " + de + "-" + ate + ".\n" +
+                                recovery.getResumoRecuperacao()).queue();
+                    } else {
+                        String texto = regs.stream().map(Chunk.RecordEntry::toLine)
+                                .reduce((a, b) -> a + "\n" + b).orElse("");
+                        if (texto.length() <= 1800) {
+                            event.getHook().sendMessage("✅ Recuperados " + regs.size() + " registos:\n```text\n" + texto +
+                                    "\n```\n" + recovery.getResumoRecuperacao()).queue();
+                        } else {
+                            byte[] anexo = texto.getBytes(StandardCharsets.UTF_8);
+                            event.getHook().sendMessage("✅ Recuperados " + regs.size() + " registos (" + de + ".." + ate + ").\n" +
+                                    recovery.getResumoRecuperacao())
+                                    .addFiles(FileUpload.fromData(anexo, "recuperacao-" + de + "-" + ate + ".txt"))
+                                    .queue();
+                        }
+                    }
+                }, "tpf-recuperar").start();
             }
 
             case "replica-token" -> {
@@ -579,8 +673,8 @@ public class LeaderBot extends ListenerAdapter {
                     event.reply("❌ Argumento inválido: indique o identificador da réplica a remover.").setEphemeral(true).queue();
                     return;
                 }
-                registry.removerReplica(id);
-                boolean existia = hub.revogarReplica(id);
+                registry.removerReplica(id); //chama a função que remove a replica do ficheiro 
+                boolean existia = hub.revogarReplica(id); // remove a ligação da replica ao hub, alem de remover os seus ficheiros de chave privada e publica
                 logEvent("REPLICA-REMOVIDA", id);
                 event.reply(existia
                         ? "🗑️ Réplica **" + id + "** removida de `replicas.txt`, desligada e excluída da colocação."
